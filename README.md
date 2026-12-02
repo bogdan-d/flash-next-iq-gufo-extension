@@ -16,7 +16,7 @@ the two never compete for a file. GGML `Q2_0` (two UD 3.1 layers) is a type Gufo
 provider sets `accepts_unsized_tensors` and sizes and decodes it itself.
 
 - **Maintainer:** [@storm1er](https://github.com/storm1er) — issues and pull requests on this repository.
-- **Gufo:** 0.34.0 (extension API `>= 0.3.0`), tested with v0.34.0 `2845939b` and `main` `5ace393c`.
+- **Gufo:** The vendored base is 0.34.0. This branch also builds against the 0.39.0 SDK and uses Gufo’s SHA-256 API for projector identity.
 - **Platforms:** Linux x86-64, AMD `gfx1151` (Strix Halo), ROCm 10.
 - **License:** MIT (source). Model weights: [Qwen Community License 1.0](https://huggingface.co/Qwen/Qwen3.8-Flash-Next/blob/main/LICENSE);
   this repository ships no weights.
@@ -41,12 +41,10 @@ projector (0.9 GB). Use the `Q8_0` drafter: it accepts noticeably more draft tok
 
 ### Install as a module (recommended)
 
-Into an installed Gufo 0.34 (the `gufo-runtime` container, Nix `#sdk`, or a source build's SDK; see
-[Gufo extensions](https://github.com/gufo-org/gufo/blob/main/docs/extensions.md)):
+Install from the local checkout with the SDK in the Gufo runtime image. [Gufo extensions](https://github.com/gufo-org/gufo/blob/v0.39.0/docs/extensions.md)
 
 ```sh
-gufo extension install flash_next_iq      # once listed in the Gufo extension registry
-gufo extension install https://github.com/storm1er/flash-next-iq-gufo-extension@<commit>
+gufo extension install . --yes
 gufo serve --host 0.0.0.0 --port 8080 llm \
   --model /models/UD-IQ4_XS/Qwen3.8-Flash-Next-UD-IQ4_XS-00001-of-00004.gguf \
   --speculative mtp --mtp-model /models/MTP/mtp-Qwen3.8-Flash-Next-Q8_0.gguf \
@@ -58,7 +56,7 @@ gufo serve --host 0.0.0.0 --port 8080 llm \
 With the stock container, keep the module store in a volume and run the server with the same store:
 
 ```sh
-IMG=ghcr.io/gufo-org/toolboxes/gufo-runtime:0.34.0
+IMG=ghcr.io/gufo-org/toolboxes/gufo-runtime:0.39.0
 STORE="-v gufo-extensions:/ext -e GUFO_EXTENSIONS_DIR=/ext"
 docker run --rm --user 0:0 $STORE -v "$PWD:/src:ro" $IMG gufo extension install /src --yes
 docker run --rm --user 0:0 $STORE --device /dev/kfd --device /dev/dri \
@@ -72,9 +70,10 @@ certificate ... unable to get local issuer certificate": the image's Git has no 
 e.g. `-v /etc/ssl/certs:/etc/ssl/certs:ro -e GIT_SSL_CAINFO=/etc/ssl/certs/ca-certificates.crt
 -e SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt`; local directories need nothing.
 
-Under Docker, run as root (`--user 0:0`): as the image's unprivileged `gufo` user the 80 GiB weight upload
-fails to allocate its pinned staging buffer ("weight upload staging allocation failed"). Rootless Podman
-with `--userns=keep-id`, as in Gufo's toolbox README, has not been tested with this extension.
+Under Docker with Gufo 0.34.0, run as root (`--user 0:0`): as the image's unprivileged `gufo` user the
+80 GiB weight upload failed to allocate its pinned staging buffer ("weight upload staging allocation
+failed"). With Gufo 0.39.0, rootless Podman with `--userns=keep-id`, as in Gufo's toolbox README, loads
+the module, merges a text LoRA and serves text and image requests.
 
 ### Prebuilt containers
 
@@ -122,8 +121,8 @@ gufo serve llm --model /models/UD-IQ4_XS/Qwen3.8-Flash-Next-UD-IQ4_XS-00001-of-0
   wide (128-row) down tiles use the format-generic `RoutedF16GEMMKernel`.
 - The `Q4_K_M` MTP drafter's Q4_K/Q5_0 projections prefill on the tiled MMQ GEMM (dp4a), not the
   F16 matrix cores; the trunk is unaffected.
-- The vision encoder is Gufo's (vendored) and is validated as far as loading (`--mmproj`); image
-  requests follow the built-in provider's path.
+- The vision encoder is Gufo's (vendored); image requests follow the built-in provider's path and were
+  answered correctly with Gufo 0.39.0.
 
 ## Quality and performance
 
@@ -201,15 +200,9 @@ release. Locally:
 
 ### Vendoring
 
-`src/qwen/` and `src/testing/compare/` are copies of Gufo's private `src/families/qwen` and
-`src/testing/compare` (external extensions cannot link those targets), **verbatim upstream after a
-mechanical transform**: includes rewritten to the extension API headers and family-owned symbols renamed
-into private namespaces (`gufo::hip`/`tokenization`/`speculative`/`testing` → `*_iq`,
-`gufo::models::qwen` → `gufo::models::qwen_iq`, `qfn_` → `fniq_`), so the extension links next to Gufo's
-own Qwen models. `tools/vendor.sh` owns the rules: `check <gufo-src>` fails on drift, `revendor <gufo-src>
-<rev>` re-emits the trees, `regenerate <gufo-src> <rev>` re-records the revision. `.upstream-rev` pins it
-(Gufo v0.34.0); `tools/iq-family.patch` is empty: all IQ code lives in this extension's own model and
-device layer.
+The extension vendors `src/qwen/` and `src/testing/compare/` from the Gufo 0.34.0 commit in `.upstream-rev`. The vendor script rewrites includes to use the extension SDK and renames family-owned symbols so the module can load alongside Gufo’s built-in models. `tools/iq-family.patch` adapts GGUF geometry, logging and projector hashing for the 0.39.0 SDK.
+
+Use `tools/vendor.sh check <gufo-src>` to verify the tree against the pinned source and patch. Use `revendor <gufo-src> <rev>` to re-emit the trees and `regenerate <gufo-src> <rev>` to record the patch and revision.
 
 ### Updating Gufo
 

@@ -1,0 +1,126 @@
+diff --git a/src/qwen/hip_common/gemm_route.hpp b/src/qwen/hip_common/gemm_route.hpp
+index d6e908c..a1f97cb 100644
+--- a/src/qwen/hip_common/gemm_route.hpp
++++ b/src/qwen/hip_common/gemm_route.hpp
+@@ -9,6 +9,14 @@
+ #include <gufo/ext/gguf_reader.hpp>
+ #include <gufo/ext/experimental/ggml_dequant.hpp>
+
++// Gufo 0.39 moved GGUF byte geometry into the reader. The pinned 0.34 vendoring base still provides it under quant.
++#if __has_include("src/core/quant/ggml_dequant.hpp")
++namespace gufo::core {
++using quant::QuantizedBlockElements;
++using quant::QuantizedRowBytes;
++}  // namespace gufo::core
++#endif
++
+ namespace gufo::models::qwen_iq {
+
+ enum class QwenGemmMode : std::uint8_t {
+@@ -53,7 +61,7 @@ struct QwenGemmFormatCapabilities {
+ };
+
+ /// Static format capability metadata. Runtime byte geometry remains owned by
+-/// quant::QuantizedRowBytes/EncodedSizeBytes; this descriptor only states the
++/// core::QuantizedRowBytes/EncodedSizeBytes; this descriptor only states the
+ /// logical block alignment required before a route can be selected.
+ [[nodiscard]] constexpr QwenGemmFormatCapabilities DescribeQwenGemmFormat(
+     core::GgmlType type) noexcept {
+@@ -83,7 +91,7 @@ struct QwenGemmFormatCapabilities {
+     case core::GgmlType::kQ6_K:
+     case core::GgmlType::kQ8_K:
+       return {.quantized = true,
+-              .block_elements = ::gufo::quant::QuantizedBlockElements(type),
++              .block_elements = ::gufo::core::QuantizedBlockElements(type),
+               .cpu_direct = true,
+               .hip_decode_direct = true,
+               .hip_prefill_direct = true};
+diff --git a/src/qwen/kernels/prefill_quant_gemm.hip b/src/qwen/kernels/prefill_quant_gemm.hip
+index 892ad0d..4710190 100644
+--- a/src/qwen/kernels/prefill_quant_gemm.hip
++++ b/src/qwen/kernels/prefill_quant_gemm.hip
+@@ -1134,7 +1134,7 @@ void LaunchKQuantSmallBatchTyped(const void* w, const float* fp32_x, float* y,
+     if constexpr (Batch >= 2 && (WType == core::GgmlType::kQ4_K ||
+                                  WType == core::GgmlType::kQ5_K)) {
+       if (FitsSmallBatch32BitIndices(Batch, m, k,
+-                                     quant::QuantizedRowBytes(WType, k))) {
++                                     core::QuantizedRowBytes(WType, k))) {
+         if constexpr (WType == core::GgmlType::kQ4_K) {
+           const bool up = ffn_up;
+           const bool down = m == 5120 && k == 17408;
+@@ -1365,7 +1365,7 @@ void LaunchKQuantSmallBatchByType(core::GgmlType type, const void* w,
+             launch_indices.template operator()<true>();
+           } else if (FitsSmallBatch32BitIndices(
+                          Batch, m, k,
+-                         quant::QuantizedRowBytes(core::GgmlType::kQ6_K, k))) {
++                         core::QuantizedRowBytes(core::GgmlType::kQ6_K, k))) {
+             launch_indices.template operator()<true>();
+           } else {
+             launch_indices.template operator()<false>();
+@@ -1522,7 +1522,7 @@ void LaunchBatchedQuantGEMMPreQuantized(core::GgmlType type, const void* w,
+   // BatchedQuantGEMVKernel, one warp per (row, token), which re-reads the whole
+   // weight matrix once per token and is unusable at prefill batch.
+   if (type != core::GgmlType::kQ8_0) {
+-    if (::gufo::quant::QuantizedBlockElements(type) != 0) {
++    if (::gufo::core::QuantizedBlockElements(type) != 0) {
+       LaunchKQuantWmmaGEMM(type, w, q8_1_x, y, batch, m, k, stream);
+     }
+     return;
+diff --git a/src/qwen/vision/encoder.hip b/src/qwen/vision/encoder.hip
+index 1307926..e56733f 100644
+--- a/src/qwen/vision/encoder.hip
++++ b/src/qwen/vision/encoder.hip
+@@ -1,7 +1,6 @@
+ #include <hip/hip_bfloat16.h>
+ #include <hip/hip_runtime.h>
+ #include <hipblas/hipblas.h>
+-#include <openssl/evp.h>
+
+ #include <algorithm>
+ #include <array>
+@@ -16,10 +15,11 @@
+ #include <unordered_map>
+ #include <utility>
+
++#include <gufo/ext/sha256.hpp>
+ #include <gufo/ext/gguf_reader.hpp>
+ #include <gufo/ext/experimental/host_allocations.hpp>
+ #include <gufo/ext/experimental/managed_alloc.hpp>
+-#include "src/core/logging/logging.hpp"
++#include <gufo/ext/host.hpp>
+ #include "qwen/kernels/ops/gemm.hpp"
+ #include "qwen/vision/encoder.hpp"
+
+@@ -575,27 +575,14 @@ std::shared_ptr<Encoder> Encoder::Open(const std::filesystem::path& target,
+ }
+ const std::string& Encoder::identity() const {
+   std::call_once(impl_->identity_once, [&] {
+-    // Hash the complete projector once. OpenSSL uses the CPU's SHA
++    // Hash the complete projector once. The hasher uses the CPU's SHA
+     // instructions, avoiding seconds of scalar hashing on the first image.
+-    const std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> hash(
+-        EVP_MD_CTX_new(), EVP_MD_CTX_free);
+-    if (!hash || EVP_DigestInit_ex(hash.get(), EVP_sha256(), nullptr) != 1)
+-      throw std::runtime_error("cannot initialize vision fingerprint");
++    crypto::Sha256Hasher hash;
+     for (const auto& region : impl_->reader->GetMappedRegions()) {
+-      if (EVP_DigestUpdate(hash.get(), region.data, region.size) != 1)
+-        throw std::runtime_error("cannot hash vision projector");
+-    }
+-    std::array<unsigned char, 32> digest{};
+-    unsigned length = 0;
+-    if (EVP_DigestFinal_ex(hash.get(), digest.data(), &length) != 1 ||
+-        length != digest.size())
+-      throw std::runtime_error("cannot finish vision fingerprint");
+-    constexpr std::string_view hex = "0123456789abcdef";
+-    impl_->identity.reserve(digest.size() * 2);
+-    for (const auto byte : digest) {
+-      impl_->identity.push_back(hex[byte >> 4]);
+-      impl_->identity.push_back(hex[byte & 15]);
++      hash.Update(std::span(static_cast<const std::uint8_t*>(region.data),
++                            region.size));
+     }
++    impl_->identity = hash.FinishHex();
+   });
+   return impl_->identity;
+ }
